@@ -5,7 +5,7 @@ import numpy as np
 import eccodes as ec
 
 SITE = os.environ.get("SITE", "")
-VERSIE = 1
+VERSIE = 2
 LEEG = -32768
 BASIS = "https://dd.weather.gc.ca"
 STAPPEN = list(range(0, 145, 3)) + list(range(150, 241, 6))
@@ -48,6 +48,31 @@ PARAMETERS = {
     "straalstroom": ("Straalstroom", "km/u", 10, ["u300", "v300"]),
     "zicht": ("Zicht", "m", 1, ["vis"]),
 }
+
+
+# polair- en vortexkaart: heel rond, 90 t/m 10 graden N (om de 5), lengte om de 15
+P_LAT = list(range(90, 9, -5))
+P_LON = list(range(0, 360, 15))
+P_VELDEN = [("msl", None), ("gh", 500), ("gh", 100), ("gh", 50)]
+
+
+def schrijf_pool(velden, stappen):
+    """velden: {(code, vlak, stap): raster}. Geeft de stappen die compleet zijn."""
+    os.makedirs("site/pool", exist_ok=True)
+    klaar = []
+    for s in stappen:
+        if all((c, v, s) in velden for c, v in P_VELDEN):
+            delen = [velden[(c, v, s)] / (10 if c == "msl" else 1) for c, v in P_VELDEN]
+            with open(f"site/pool/{s:03d}.bin", "wb") as f:
+                f.write(b"".join(int16(d) for d in delen))
+            klaar.append(s)
+    return klaar
+
+
+P_EXTRA = {"gh100": r"GeopotentialHeight_IsbL-0100",
+           "gh50": r"GeopotentialHeight_IsbL-0050"}
+P_NAAM = {"msl": ("msl", None), "gh500": ("gh", 500),
+          "gh100": ("gh", 100), "gh50": ("gh", 50)}
 
 
 def get(url):
@@ -133,9 +158,11 @@ def naar_gebieden(data):
     w = np.where(w > 1e29, np.nan, w)
 
     uit = {}
-    for naam, (n, z, west, oost, stap) in GEBIEDEN.items():
-        lat = np.arange(n, z - stap / 2, -stap)
-        lon = np.arange(west, oost + stap / 2, stap)
+    roosters = {naam: (np.arange(n, z - stap / 2, -stap),
+                       np.arange(west, oost + stap / 2, stap))
+                for naam, (n, z, west, oost, stap) in GEBIEDEN.items()}
+    roosters["pool"] = (np.array(P_LAT, float), np.array(P_LON, float))
+    for naam, (lat, lon) in roosters.items():
         fy = np.clip((lat - lat0) / dy, 0, ny - 1)
         fx = ((lon - lon0) % 360) / dx
         y0 = np.minimum(np.floor(fy).astype(int), ny - 2)
@@ -156,6 +183,12 @@ def stap(t, namen, s):
         if n in aanwezig:
             bestand = aanwezig[n].split("/")[-1]
             uit[sleutel] = naar_gebieden(get(map_url(t, s) + bestand))
+    if s % 12 == 0:
+        for sleutel, patroon in P_EXTRA.items():
+            n = next((n for n in aanwezig if re.fullmatch(patroon, n)), None)
+            if n:
+                bestand = aanwezig[n].split("/")[-1]
+                uit[sleutel] = naar_gebieden(get(map_url(t, s) + bestand))
     print("stap", s, flush=True)
     return uit
 
@@ -286,6 +319,10 @@ def main():
     info = dict(run=naam, binnen=binnen, eerste=eerste or binnen, versie=VERSIE,
                 stappen=alle_stappen, runs=runs, nieuw=len(stappen),
                 **gebieden["groot"], gebieden=gebieden, parameters=klaar)
+    wil = [s for s in stappen if s % 12 == 0 and s <= 240]
+    velden = {(*P_NAAM[k], s): v["pool"] for s, d in zip(stappen, data)
+              for k, v in d.items() if k in P_NAAM}
+    info["pool"] = dict(stappen=schrijf_pool(velden, wil))
     with open("site/index.json", "w") as f:
         json.dump(info, f, ensure_ascii=False)
     print("Klaar:", naam, len(klaar), "parameters:", ", ".join(klaar))
