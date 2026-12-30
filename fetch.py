@@ -38,6 +38,8 @@ PARAMETERS = {
     "temperatuur": ("Temperatuur", "°C", 10, ["t2m"]),
     "dauwpunt": ("Dauwpunt", "°C", 10, ["d2m"]),
     "neerslag": ("Neerslag per tijdstap", "mm", 10, ["tp"]),
+    # zelf berekend: neerslag die bij vorst of net erboven valt (mm water)
+    "sneeuw": ("Sneeuw per tijdstap", "mm", 10, ["tp", "t2m"]),
     "wind": ("Wind", "km/u", 10, ["u10", "v10"]),
     "windrichting": ("Windrichting", "°", 1, ["u10", "v10"]),
     "windstoten": ("Windstoten", "km/u", 10, ["stoot"]),
@@ -209,6 +211,12 @@ def reken(p, v):
         return v[0] * 3.6
     if p == "neerslag":  # opgeteld vanaf de start van de run
         return np.maximum(np.diff(v[0], axis=0, prepend=v[0][:1]), 0)
+    if p == "sneeuw":
+        mm = np.maximum(np.diff(v[0], axis=0, prepend=v[0][:1]), 0)
+        # gemiddelde temperatuur van begin en eind van de tijdstap
+        t = (v[1] + np.concatenate([v[1][:1], v[1][:-1]])) / 2 - 273.15
+        sneeuw = np.where(t <= 0.5, mm, 0)
+        return np.where(np.isfinite(t) & np.isfinite(mm), sneeuw, np.nan)
     return v[0]
 
 
@@ -240,7 +248,7 @@ def vul_aan(oud, naam, stappen, klaar):
             i = oud["stappen"].index(was)
             oude_duur = was - oud["stappen"][i - 1] if i else nieuw - vorige
             for pad, data in zip(paden(nieuw), inhoud):
-                if "/neerslag/" in pad:
+                if "/neerslag/" in pad or "/sneeuw/" in pad:
                     w = np.frombuffer(data, "<i2").astype("float32")
                     w[w == LEEG] = np.nan
                     data = int16(w * (nieuw - vorige) / oude_duur)
@@ -259,11 +267,14 @@ def main():
     eerste, vorig = None, None
     try:
         oud = json.loads(get(f"{SITE}/index.json?t={int(time.time())}"))
-        if oud.get("versie") == VERSIE:
+        # zonder sneeuw in de oude gegevens: alles opnieuw maken
+        goed = (oud.get("versie") == VERSIE
+                and "sneeuw" in oud.get("parameters", {}))
+        if goed:
             vorig = oud
         if oud["run"] == naam:
             eerste = oud.get("eerste", oud.get("binnen"))
-            if oud.get("versie") == VERSIE and oud.get("nieuw", 0) >= len(stappen):
+            if goed and oud.get("nieuw", 0) >= len(stappen):
                 print("Geen nieuwe run:", naam)
                 return False
     except Exception as e:
